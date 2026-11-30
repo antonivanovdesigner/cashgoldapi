@@ -1,14 +1,20 @@
 export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  // Полностью отключаем кэш на время проверки
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-
   const withHistory = req.query.history === '1';
+  res.setHeader(
+    'Cache-Control',
+    withHistory
+      ? 'public, s-maxage=300, stale-while-revalidate=600'
+      : 'public, s-maxage=5, stale-while-revalidate=15'
+  );
+
   const OUNCE = 31.1034768;
   const ASSAYS = [375, 500, 583, 585, 750, 850, 900, 958, 999];
 
@@ -20,7 +26,38 @@ export default async function handler(req, res) {
     return prices;
   };
 
-  const debugLog = [];
+  const fetchJsonWithTimeout = async (url, timeoutMs = 4000) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; CashGoldBot/1.0)',
+          'Accept': 'application/json,text/plain,*/*'
+        }
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const getMetalPrice = async (symbol) => {
+    const endpoints = [
+      `https://api.gold-api.com/price/${symbol}`,
+      `https://data-asg.goldprice.org/dbXR/${symbol === 'XAU' ? 'USD' : 'USD'}`
+    ];
+
+    try {
+      const j = await fetchJsonWithTimeout(endpoints[0], 4000);
+      const val = Number(j?.price);
+      if (val > 0) return val;
+    } catch (e) {}
+
+    return null;
+  };
 
   const getUsdRub = async () => {
     const fxSources = [
@@ -38,77 +75,56 @@ export default async function handler(req, res) {
         name: 'er_api',
         url: 'https://open.er-api.com/v6/latest/USD',
         parse: (j) => Number(j?.rates?.RUB)
-      },
-      {
-        name: 'exchangerate_host',
-        url: 'https://api.exchangerate.host/latest?base=USD&symbols=RUB',
-        parse: (j) => Number(j?.rates?.RUB)
       }
     ];
 
     for (const src of fxSources) {
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
-        const r = await fetch(src.url, {
-          signal: controller.signal,
-          headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        clearTimeout(timer);
-
-        if (!r.ok) {
-          debugLog.push(`${src.name}: HTTP ${r.status}`);
-          continue;
-        }
-        const j = await r.json();
+        const j = await fetchJsonWithTimeout(src.url, 3500);
         const rate = src.parse(j);
         if (rate > 0) {
-          debugLog.push(`${src.name}: OK (${rate})`);
           return { usdRub: rate, source: 'live_interbank', provider: src.name };
         }
-        debugLog.push(`${src.name}: invalid rate`);
-      } catch (e) {
-        debugLog.push(`${src.name}: ${e.name || e.message}`);
-      }
+      } catch (e) {}
     }
 
-    const cbrRes = await fetch('https://www.cbr-xml-daily.ru/daily_json.js');
-    const cbrJson = await cbrRes.json();
-    return {
-      usdRub: Number(cbrJson?.Valute?.USD?.Value),
-      source: 'fallback_cbr',
-      provider: 'cbr'
-    };
+    try {
+      const cbrJson = await fetchJsonWithTimeout('https://www.cbr-xml-daily.ru/daily_json.js', 4000);
+      const rate = Number(cbrJson?.Valute?.USD?.Value);
+      if (rate > 0) {
+        return { usdRub: rate, source: 'fallback_cbr', provider: 'cbr' };
+      }
+    } catch (e) {}
+
+    return { usdRub: null, source: 'unavailable', provider: 'none' };
   };
 
   try {
-    const [goldRes, silverRes, fxData] = await Promise.all([
-      fetch('https://api.gold-api.com/price/XAU'),
-      fetch('https://api.gold-api.com/price/XAG').catch(() => null),
+    const [goldSettled, silverSettled, fxSettled] = await Promise.allSettled([
+      getMetalPrice('XAU'),
+      getMetalPrice('XAG'),
       getUsdRub()
     ]);
 
-    const goldJson = await goldRes.json();
-    const silverJson = silverRes && silverRes.ok ? await silverRes.json() : null;
+    const goldUsd = goldSettled.status === 'fulfilled' ? goldSettled.value : null;
+    const silverUsd = silverSettled.status === 'fulfilled' ? silverSettled.value : null;
+    const fxData =
+      fxSettled.status === 'fulfilled'
+        ? fxSettled.value
+        : { usdRub: null, source: 'unavailable', provider: 'none' };
 
-    const goldUsd = Number(goldJson?.price);
-    const silverUsd = Number(silverJson?.price);
-    const { usdRub, source, provider } = fxData;
-
-    if (!(goldUsd > 0 && usdRub > 0)) {
-      throw new Error('Invalid quote values');
-    }
+    const usdRub = fxData.usdRub;
+    const hasCore = goldUsd > 0 && usdRub > 0;
 
     const payload = {
-      ok: true,
-      source,
-      provider,
-      debug: debugLog,
+      ok: Boolean(hasCore),
+      source: fxData.source,
+      provider: fxData.provider,
       timestamp: Date.now(),
-      xau_usd: Number(goldUsd.toFixed(2)),
+      xau_usd: goldUsd > 0 ? Number(goldUsd.toFixed(2)) : null,
       xag_usd: silverUsd > 0 ? Number(silverUsd.toFixed(2)) : null,
-      usd_rub: Number(usdRub.toFixed(2)),
-      prices: calcAssays(goldUsd, usdRub)
+      usd_rub: usdRub > 0 ? Number(usdRub.toFixed(2)) : null,
+      prices: hasCore ? calcAssays(goldUsd, usdRub) : null
     };
 
     if (withHistory) {
@@ -119,8 +135,8 @@ export default async function handler(req, res) {
         dates.push(d);
       }
 
-      const [histGoldRes, ...cbrResults] = await Promise.all([
-        fetch('https://xaus.com/api/v1/history').catch(() => null),
+      const [histGoldSettled, ...cbrSettled] = await Promise.allSettled([
+        fetchJsonWithTimeout('https://xaus.com/api/v1/history', 4500),
         ...dates.map(async (d) => {
           const dateStr = [
             d.getFullYear(),
@@ -128,38 +144,40 @@ export default async function handler(req, res) {
             String(d.getDate()).padStart(2, '0')
           ].join('-');
           const [y, m, dd] = dateStr.split('-');
-          try {
-            const r = await fetch(`https://www.cbr-xml-daily.ru/archive/${y}/${m}/${dd}/daily_json.js`);
-            if (!r.ok) return null;
-            const j = await r.json();
-            return { date: dateStr, value: j?.Valute?.USD?.Value };
-          } catch (e) {
-            return null;
-          }
+          const j = await fetchJsonWithTimeout(
+            `https://www.cbr-xml-daily.ru/archive/${y}/${m}/${dd}/daily_json.js`,
+            2500
+          );
+          const val = Number(j?.Valute?.USD?.Value);
+          return val > 0 ? { date: dateStr, value: val } : null;
         })
       ]);
 
       let goldPoints = [];
-      if (histGoldRes && histGoldRes.ok) {
-        const hJson = await histGoldRes.json();
-        goldPoints = (hJson.points || [])
+      if (histGoldSettled.status === 'fulfilled' && Array.isArray(histGoldSettled.value?.points)) {
+        goldPoints = histGoldSettled.value.points
           .map((p) => ({ date: p.d, value: Number(p.c) }))
+          .filter((p) => p.date && p.value > 0)
           .sort((a, b) => a.date.localeCompare(b.date))
           .slice(-35);
       }
 
-      const rubPoints = cbrResults.filter((x) => x && x.value > 0);
+      const rubPoints = cbrSettled
+        .filter((item) => item.status === 'fulfilled' && item.value)
+        .map((item) => item.value);
+
       const todayStr = new Date().toISOString().slice(0, 10);
 
-      if (goldPoints.length) {
-        if (goldPoints[goldPoints.length - 1].date === todayStr) {
+      if (goldUsd > 0) {
+        if (goldPoints.length && goldPoints[goldPoints.length - 1].date === todayStr) {
           goldPoints[goldPoints.length - 1].value = payload.xau_usd;
         } else {
           goldPoints.push({ date: todayStr, value: payload.xau_usd });
         }
       }
-      if (rubPoints.length) {
-        if (rubPoints[rubPoints.length - 1].date === todayStr) {
+
+      if (usdRub > 0) {
+        if (rubPoints.length && rubPoints[rubPoints.length - 1].date === todayStr) {
           rubPoints[rubPoints.length - 1].value = payload.usd_rub;
         } else {
           rubPoints.push({ date: todayStr, value: payload.usd_rub });
@@ -172,7 +190,7 @@ export default async function handler(req, res) {
       };
     }
 
-    return res.status(200).json(payload);
+    return res.status(hasCore ? 200 : 503).json(payload);
   } catch (err) {
     return res.status(502).json({
       ok: false,
