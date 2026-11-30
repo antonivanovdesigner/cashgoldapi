@@ -1,30 +1,59 @@
 export default async function handler(req, res) {
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  res.setHeader('Cache-Control', 's-maxage=5, stale-while-revalidate=10');
+
+  const OUNCE = 31.1034768;
+  const ASSAYS = [375, 500, 583, 585, 750, 850, 900, 958, 999];
+
+  const calcAssays = (goldUsd, usdRub) => {
+    const prices = {};
+    ASSAYS.forEach((f) => {
+      prices[f] = Math.round(((goldUsd * usdRub) / OUNCE) * (f / 1000));
+    });
+    return prices;
+  };
+
   try {
-    const [goldRes, rubRes] = await Promise.all([
-      fetch('https://informers.forexpf.ru/js/legacy/commod/017864523.js', {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://www.profinance.ru/'
-        }
-      }),
-      fetch('https://informers.forexpf.ru/export/euusrub.js', {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://www.profinance.ru/'
-        }
-      })
+    // Параллельно запрашиваем спот золота и живой межбанковский курс USD/RUB
+    const [goldRes, fxRes] = await Promise.all([
+      fetch('https://api.gold-api.com/price/XAU'),
+      fetch('https://open.er-api.com/v6/latest/USD')
     ]);
 
-    const goldText = await goldRes.text();
-    const rubText = await rubRes.text();
+    const goldJson = await goldRes.json();
+    const fxJson = await fxRes.json();
 
-    return res.status(200).json({
-      goldStatus: goldRes.status,
-      rubStatus: rubRes.status,
-      goldSample: goldText.slice(0, 400),
-      rubSample: rubText.slice(0, 400)
-    });
+    const goldUsd = Number(goldJson.price);
+    let usdRub = Number(fxJson?.rates?.RUB);
+    let source = 'live_interbank';
+
+    // Если межбанк временно недоступен — подстраховываемся курсом ЦБ РФ
+    if (!(usdRub > 0)) {
+      const cbrRes = await fetch('https://www.cbr-xml-daily.ru/daily_json.js');
+      const cbrJson = await cbrRes.json();
+      usdRub = Number(cbrJson?.Valute?.USD?.Value);
+      source = 'fallback_cbr';
+    }
+
+    if (goldUsd > 0 && usdRub > 0) {
+      return res.status(200).json({
+        ok: true,
+        source,
+        timestamp: Date.now(),
+        xau_usd: Number(goldUsd.toFixed(2)),
+        usd_rub: Number(usdRub.toFixed(2)),
+        prices: calcAssays(goldUsd, usdRub)
+      });
+    }
+
+    throw new Error('Invalid quote values');
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return res.status(502).json({
+      ok: false,
+      error: err.message
+    });
   }
 }
