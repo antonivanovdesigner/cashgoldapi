@@ -1,5 +1,9 @@
 {
-  "name": "cashgold-quotes-api",
+  "name": "cashgold-layero-api",
   "version": "1.0.0",
-  "type": "module"
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  }
 }
