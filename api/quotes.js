@@ -17,6 +17,7 @@ export default async function handler(req, res) {
 
   const OUNCE = 31.1034768;
   const ASSAYS = [375, 500, 583, 585, 750, 850, 900, 958, 999];
+  const UA = 'Mozilla/5.0 (compatible; CashGoldBot/1.0)';
 
   const calcAssays = (goldUsd, usdRub) => {
     const prices = {};
@@ -26,23 +27,22 @@ export default async function handler(req, res) {
     return prices;
   };
 
-  const fetchJsonWithTimeout = async (url, timeoutMs = 4000) => {
+  const fetchWithTimeout = async (url, timeoutMs, parse) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const r = await fetch(url, {
         signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; CashGoldBot/1.0)',
-          'Accept': 'application/json,text/plain,*/*'
-        }
+        headers: { 'User-Agent': UA, Accept: 'application/json,text/xml,text/plain,*/*' }
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.json();
+      return await parse(r);
     } finally {
       clearTimeout(timer);
     }
   };
+  const fetchJsonWithTimeout = (url, ms = 4000) => fetchWithTimeout(url, ms, (r) => r.json());
+  const fetchTextWithTimeout = (url, ms = 5000) => fetchWithTimeout(url, ms, (r) => r.text());
 
   const getMetalPrice = async (symbol) => {
     try {
@@ -50,7 +50,6 @@ export default async function handler(req, res) {
       const val = Number(j?.price);
       if (val > 0) return val;
     } catch (e) {}
-
     return null;
   };
 
@@ -94,6 +93,53 @@ export default async function handler(req, res) {
     return { usdRub: null, source: 'unavailable', provider: 'none' };
   };
 
+  // ---------- История ----------
+  const pad = (n) => String(n).padStart(2, '0');
+
+  // Курс USD/RUB ЦБ РФ за период — ОДИН запрос вместо 33 параллельных
+  const getCbrHistory = async (days = 45) => {
+    const from = new Date(Date.now() - days * 86400000);
+    const to = new Date();
+    const fmt = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+    const url =
+      `https://www.cbr.ru/scripts/XML_dynamic.asp?date_req1=${fmt(from)}&date_req2=${fmt(to)}&VAL_NM_RQ=R01235`;
+    const xml = await fetchTextWithTimeout(url, 6000);
+    const points = [];
+    const re = /<Record[^>]*Date="(\d{2})\.(\d{2})\.(\d{4})"[^>]*>[\s\S]*?<Value>([\d,\.]+)<\/Value>/g;
+    let m;
+    while ((m = re.exec(xml))) {
+      const value = Number(m[4].replace(',', '.'));
+      if (value > 0) points.push({ date: `${m[3]}-${m[2]}-${m[1]}`, value });
+    }
+    return points.sort((a, b) => a.date.localeCompare(b.date));
+  };
+
+  // Серебро XAG/USD за период (дневные закрытия). Пробуем несколько тикеров Yahoo.
+  const getSilverHistory = async () => {
+    const tickers = ['XAGUSD=X', 'SI=F'];
+    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+    for (const t of tickers) {
+      for (const h of hosts) {
+        try {
+          const j = await fetchJsonWithTimeout(
+            `https://${h}/v8/finance/chart/${encodeURIComponent(t)}?range=2mo&interval=1d`,
+            5000
+          );
+          const r = j?.chart?.result?.[0];
+          const ts = r?.timestamp;
+          const close = r?.indicators?.quote?.[0]?.close;
+          if (!Array.isArray(ts) || !Array.isArray(close)) continue;
+          const pts = ts
+            .map((s, i) => ({ date: new Date(s * 1000).toISOString().slice(0, 10), value: Number(close[i]) }))
+            .filter((p) => p.value > 5 && p.value < 500) // серебро ~ 20–100 $/oz; отсекаем мусор
+            .sort((a, b) => a.date.localeCompare(b.date));
+          if (pts.length >= 5) return pts;
+        } catch (e) {}
+      }
+    }
+    return [];
+  };
+
   try {
     const [goldSettled, silverSettled, fxSettled] = await Promise.allSettled([
       getMetalPrice('XAU'),
@@ -123,31 +169,23 @@ export default async function handler(req, res) {
     };
 
     if (withHistory) {
-      const dates = [];
-      for (let i = 32; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
-        dates.push(d);
-      }
-
-      const [histGoldSettled, histSilverSettled, ...cbrSettled] = await Promise.allSettled([
+      const [histGoldSettled, cbrSettled, histSilverSettled] = await Promise.allSettled([
         fetchJsonWithTimeout('https://xaus.com/api/v1/history', 4500),
-        fetchJsonWithTimeout('https://xaus.com/api/v1/history?symbol=XAG', 4500),
-        ...dates.map(async (d) => {
-          const dateStr = [
-            d.getFullYear(),
-            String(d.getMonth() + 1).padStart(2, '0'),
-            String(d.getDate()).padStart(2, '0')
-          ].join('-');
-          const [y, m, dd] = dateStr.split('-');
-          const j = await fetchJsonWithTimeout(
-            `https://www.cbr-xml-daily.ru/archive/${y}/${m}/${dd}/daily_json.js`,
-            2500
-          );
-          const val = Number(j?.Valute?.USD?.Value);
-          return val > 0 ? { date: dateStr, value: val } : null;
-        })
+        getCbrHistory(45),
+        getSilverHistory()
       ]);
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+
+      const upsertToday = (arr, value) => {
+        if (!(value > 0)) return arr;
+        if (arr.length && arr[arr.length - 1].date === todayStr) {
+          arr[arr.length - 1].value = value;
+        } else {
+          arr.push({ date: todayStr, value });
+        }
+        return arr;
+      };
 
       let goldPoints = [];
       if (histGoldSettled.status === 'fulfilled' && Array.isArray(histGoldSettled.value?.points)) {
@@ -158,49 +196,15 @@ export default async function handler(req, res) {
           .slice(-35);
       }
 
-      let silverPoints = [];
-      if (histSilverSettled.status === 'fulfilled' && Array.isArray(histSilverSettled.value?.points)) {
-        silverPoints = histSilverSettled.value.points
-          .map((p) => ({ date: p.d, value: Number(p.c) }))
-          .filter((p) => p.date && p.value > 0)
-          .sort((a, b) => a.date.localeCompare(b.date))
-          .slice(-35);
-      }
-
-      const rubPoints = cbrSettled
-        .filter((item) => item.status === 'fulfilled' && item.value)
-        .map((item) => item.value);
-
-      const todayStr = new Date().toISOString().slice(0, 10);
-
-      if (goldUsd > 0) {
-        if (goldPoints.length && goldPoints[goldPoints.length - 1].date === todayStr) {
-          goldPoints[goldPoints.length - 1].value = payload.xau_usd;
-        } else {
-          goldPoints.push({ date: todayStr, value: payload.xau_usd });
-        }
-      }
-
-      if (silverUsd > 0) {
-        if (silverPoints.length && silverPoints[silverPoints.length - 1].date === todayStr) {
-          silverPoints[silverPoints.length - 1].value = payload.xag_usd;
-        } else {
-          silverPoints.push({ date: todayStr, value: payload.xag_usd });
-        }
-      }
-
-      if (usdRub > 0) {
-        if (rubPoints.length && rubPoints[rubPoints.length - 1].date === todayStr) {
-          rubPoints[rubPoints.length - 1].value = payload.usd_rub;
-        } else {
-          rubPoints.push({ date: todayStr, value: payload.usd_rub });
-        }
-      }
+      const rubPoints = cbrSettled.status === 'fulfilled' ? cbrSettled.value : [];
+      const silverPoints =
+        histSilverSettled.status === 'fulfilled' ? histSilverSettled.value.slice(-35) : [];
 
       payload.history = {
-        gold_usd: goldPoints,
-        silver_usd: silverPoints,
-        usd_rub: rubPoints
+        gold_usd: upsertToday(goldPoints, payload.xau_usd),
+        usd_rub: upsertToday(rubPoints, payload.usd_rub),
+        // пустой массив, если источник недоступен — фронт тогда использует запасной расчёт
+        silver_usd: silverPoints.length ? upsertToday(silverPoints, payload.xag_usd) : []
       };
     }
 
