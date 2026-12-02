@@ -7,7 +7,7 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const withHistory = req.query.history === '1';
+  const withHistory = req.query?.history === '1';
   res.setHeader(
     'Cache-Control',
     withHistory
@@ -45,13 +45,8 @@ export default async function handler(req, res) {
   };
 
   const getMetalPrice = async (symbol) => {
-    const endpoints = [
-      `https://api.gold-api.com/price/${symbol}`,
-      `https://data-asg.goldprice.org/dbXR/${symbol === 'XAU' ? 'USD' : 'USD'}`
-    ];
-
     try {
-      const j = await fetchJsonWithTimeout(endpoints[0], 4000);
+      const j = await fetchJsonWithTimeout(`https://api.gold-api.com/price/${symbol}`, 4000);
       const val = Number(j?.price);
       if (val > 0) return val;
     } catch (e) {}
@@ -135,8 +130,9 @@ export default async function handler(req, res) {
         dates.push(d);
       }
 
-      const [histGoldSettled, ...cbrSettled] = await Promise.allSettled([
+      const [histGoldSettled, histSilverSettled, ...cbrSettled] = await Promise.allSettled([
         fetchJsonWithTimeout('https://xaus.com/api/v1/history', 4500),
+        fetchJsonWithTimeout('https://xaus.com/api/v1/history?symbol=XAG', 4500),
         ...dates.map(async (d) => {
           const dateStr = [
             d.getFullYear(),
@@ -162,6 +158,15 @@ export default async function handler(req, res) {
           .slice(-35);
       }
 
+      let silverPoints = [];
+      if (histSilverSettled.status === 'fulfilled' && Array.isArray(histSilverSettled.value?.points)) {
+        silverPoints = histSilverSettled.value.points
+          .map((p) => ({ date: p.d, value: Number(p.c) }))
+          .filter((p) => p.date && p.value > 0)
+          .sort((a, b) => a.date.localeCompare(b.date))
+          .slice(-35);
+      }
+
       const rubPoints = cbrSettled
         .filter((item) => item.status === 'fulfilled' && item.value)
         .map((item) => item.value);
@@ -176,6 +181,14 @@ export default async function handler(req, res) {
         }
       }
 
+      if (silverUsd > 0) {
+        if (silverPoints.length && silverPoints[silverPoints.length - 1].date === todayStr) {
+          silverPoints[silverPoints.length - 1].value = payload.xag_usd;
+        } else {
+          silverPoints.push({ date: todayStr, value: payload.xag_usd });
+        }
+      }
+
       if (usdRub > 0) {
         if (rubPoints.length && rubPoints[rubPoints.length - 1].date === todayStr) {
           rubPoints[rubPoints.length - 1].value = payload.usd_rub;
@@ -186,6 +199,7 @@ export default async function handler(req, res) {
 
       payload.history = {
         gold_usd: goldPoints,
+        silver_usd: silverPoints,
         usd_rub: rubPoints
       };
     }
